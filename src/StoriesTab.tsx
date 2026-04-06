@@ -8,6 +8,9 @@ export function StoriesTab() {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [story, setStory] = useState<StoryDto | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [newJobLabel, setNewJobLabel] = useState("");
+  const [newJobHours, setNewJobHours] = useState(1);
+  const [defaultHoursDraft, setDefaultHoursDraft] = useState(0);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -41,6 +44,11 @@ export function StoriesTab() {
       });
   }, [selectedId]);
 
+  useEffect(() => {
+    const j = jobs.find((x) => x.id === selectedId);
+    if (j) setDefaultHoursDraft(j.defaultHours);
+  }, [selectedId, jobs]);
+
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();
     if (!q) return jobs;
@@ -57,12 +65,67 @@ export function StoriesTab() {
     }
   }, [story]);
 
+  const saveDefaultHours = async () => {
+    if (selectedId == null) return;
+    try {
+      await api.updateJobTypeDefaultHours(selectedId, defaultHoursDraft);
+      const list = await api.listJobTypes();
+      setJobs(list);
+      showToast("Default hours saved");
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
+  const addNewJob = async () => {
+    const label = newJobLabel.trim();
+    if (!label) {
+      showToast("Enter a job description");
+      return;
+    }
+    try {
+      const id = await api.addJobType(label, newJobHours);
+      const list = await api.listJobTypes();
+      setJobs(list);
+      setSelectedId(id);
+      setNewJobLabel("");
+      setNewJobHours(1);
+      showToast("Job added");
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
   return (
     <div className="stories-layout">
       <div className="panel" style={{ padding: 0, overflow: "hidden" }}>
         <h2 style={{ padding: "0.75rem 1rem", margin: 0, borderBottom: "1px solid var(--border)" }}>
           Job descriptions
         </h2>
+        <div className="stories-add-job" style={{ borderBottom: "1px solid var(--border)" }}>
+          <label style={{ flex: 1, marginBottom: 0, minWidth: "140px" }}>
+            New job description
+            <input
+              type="text"
+              value={newJobLabel}
+              onChange={(e) => setNewJobLabel(e.target.value)}
+              placeholder="e.g. Brake pad replacement"
+            />
+          </label>
+          <label style={{ width: "100px", marginBottom: 0 }}>
+            Default h
+            <input
+              type="number"
+              min={0}
+              step={0.1}
+              value={newJobHours}
+              onChange={(e) => setNewJobHours(parseFloat(e.target.value) || 0)}
+            />
+          </label>
+          <button type="button" className="btn btn-primary btn-small" onClick={addNewJob}>
+            Add job
+          </button>
+        </div>
         <div className="job-picker">
           <input
             type="text"
@@ -90,6 +153,26 @@ export function StoriesTab() {
         ) : (
           <>
             <h3 style={{ marginTop: 0 }}>{jobs.find((j) => j.id === story.jobTypeId)?.label}</h3>
+            <div className="row" style={{ marginBottom: "1rem", flexWrap: "wrap", gap: "0.65rem" }}>
+              <label style={{ marginBottom: 0, width: "140px" }}>
+                Default hours
+                <input
+                  type="number"
+                  min={0}
+                  step={0.1}
+                  value={defaultHoursDraft}
+                  onChange={(e) => setDefaultHoursDraft(parseFloat(e.target.value) || 0)}
+                />
+              </label>
+              <button
+                type="button"
+                className="btn btn-primary btn-small"
+                style={{ alignSelf: "flex-end" }}
+                onClick={() => void saveDefaultHours()}
+              >
+                Save default hours
+              </button>
+            </div>
             <div className="copy-row">
               <label style={{ flex: 1 }}>
                 Cause
@@ -144,6 +227,28 @@ export function StoriesTab() {
             </div>
             <button type="button" className="btn btn-primary" onClick={saveStory}>
               Save story text
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              style={{ marginLeft: "0.5rem" }}
+              onClick={async () => {
+                if (!story || !confirm("Delete this job from the list? RO lines will keep text but lose the job link.")) {
+                  return;
+                }
+                try {
+                  await api.deleteJobType(story.jobTypeId);
+                  const list = await api.listJobTypes();
+                  setJobs(list);
+                  setSelectedId(null);
+                  setStory(null);
+                  showToast("Job deleted");
+                } catch (e) {
+                  showToast(String(e));
+                }
+              }}
+            >
+              Delete job from list
             </button>
           </>
         )}

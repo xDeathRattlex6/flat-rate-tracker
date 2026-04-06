@@ -1,6 +1,6 @@
 mod db;
 
-use chrono::{Datelike, Duration, Local, NaiveDate, Weekday};
+use chrono::{Datelike, Local, NaiveDate};
 use db::init_schema;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -45,10 +45,18 @@ pub struct RoSummary {
     pub ro_number: String,
     pub work_date: String,
     pub notes: String,
+    pub created_at: String,
+    pub updated_at: String,
     pub total_hours: f64,
     pub vehicle_model_id: Option<i64>,
     pub vehicle_custom: String,
     pub vehicle_display: String,
+    pub tread_depth_1: Option<i32>,
+    pub tread_depth_2: Option<i32>,
+    pub tread_depth_3: Option<i32>,
+    pub tread_depth_4: Option<i32>,
+    pub brake_mm_1: Option<i32>,
+    pub brake_mm_2: Option<i32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -58,11 +66,30 @@ pub struct RoDetail {
     pub ro_number: String,
     pub work_date: String,
     pub notes: String,
+    pub created_at: String,
+    pub updated_at: String,
     pub total_hours: f64,
     pub vehicle_model_id: Option<i64>,
     pub vehicle_custom: String,
     pub vehicle_display: String,
+    pub tread_depth_1: Option<i32>,
+    pub tread_depth_2: Option<i32>,
+    pub tread_depth_3: Option<i32>,
+    pub tread_depth_4: Option<i32>,
+    pub brake_mm_1: Option<i32>,
+    pub brake_mm_2: Option<i32>,
     pub lines: Vec<RoLine>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct RoSearchHit {
+    pub id: i64,
+    pub ro_number: String,
+    pub work_date: String,
+    pub total_hours: f64,
+    pub pay_period_id: Option<i64>,
+    pub period_index: Option<i32>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -128,6 +155,8 @@ pub struct WorkSessionDto {
 pub struct ClockStatus {
     pub is_open: bool,
     pub open_since: Option<String>,
+    pub is_on_break: bool,
+    pub break_since: Option<String>,
     pub sessions_today: Vec<WorkSessionDto>,
 }
 
@@ -160,38 +189,91 @@ fn sql_vehicle_display() -> &'static str {
     END"
 }
 
+fn touch_ro_updated(conn: &Connection, ro_id: i64) -> Result<(), String> {
+    let now = Local::now().to_rfc3339();
+    conn.execute(
+        "UPDATE ro_entries SET updated_at = ?1 WHERE id = ?2",
+        params![now, ro_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn sum_break_overlap_seconds(
+    conn: &Connection,
+    session_id: i64,
+    ci: chrono::DateTime<Local>,
+    co: chrono::DateTime<Local>,
+) -> Result<i64, String> {
+    let mut stmt = conn
+        .prepare("SELECT break_start, break_end FROM work_breaks WHERE session_id = ?1")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![session_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut break_secs: i64 = 0;
+    for row in rows {
+        let (bs_s, be_opt) = row.map_err(|e| e.to_string())?;
+        let bs = chrono::DateTime::parse_from_rfc3339(&bs_s)
+            .map_err(|e| e.to_string())?
+            .with_timezone(&Local);
+        let be = match be_opt {
+            Some(s) => chrono::DateTime::parse_from_rfc3339(&s)
+                .map_err(|e| e.to_string())?
+                .with_timezone(&Local),
+            None => co,
+        };
+        let seg_start = ci.max(bs);
+        let seg_end = co.min(be);
+        if seg_end > seg_start {
+            break_secs += (seg_end - seg_start).num_seconds().max(0);
+        }
+    }
+    Ok(break_secs)
+}
+
 fn sum_actual_hours(conn: &Connection, start: &str, end: &str) -> Result<f64, String> {
     let today = Local::now().format("%Y-%m-%d").to_string();
     let now = Local::now();
     let mut stmt = conn
         .prepare(
-            "SELECT clock_in, clock_out, work_date FROM work_sessions
+            "SELECT id, clock_in, clock_out, work_date FROM work_sessions
              WHERE work_date >= ?1 AND work_date <= ?2",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![start, end], |r| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, String>(2)?,
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
             ))
         })
         .map_err(|e| e.to_string())?;
     let mut total_secs: i64 = 0;
     for row in rows {
-        let (ci_s, co_opt, wd) = row.map_err(|e| e.to_string())?;
+        let (session_id, ci_s, co_opt, wd) = row.map_err(|e| e.to_string())?;
         let ci = chrono::DateTime::parse_from_rfc3339(&ci_s)
             .map_err(|e| e.to_string())?
             .with_timezone(&Local);
-        if let Some(co_s) = co_opt {
-            let co = chrono::DateTime::parse_from_rfc3339(&co_s)
+        let co = if let Some(co_s) = co_opt {
+            chrono::DateTime::parse_from_rfc3339(&co_s)
                 .map_err(|e| e.to_string())?
-                .with_timezone(&Local);
-            total_secs += (co - ci).num_seconds().max(0);
+                .with_timezone(&Local)
         } else if wd == today {
-            total_secs += (now - ci).num_seconds().max(0);
-        }
+            now
+        } else {
+            continue;
+        };
+        let gross = (co - ci).num_seconds().max(0);
+        let br = sum_break_overlap_seconds(conn, session_id, ci, co)?;
+        total_secs += (gross - br).max(0);
     }
     Ok(total_secs as f64 / 3600.0)
 }
@@ -271,6 +353,60 @@ fn list_job_types(state: State<'_, DbState>) -> Result<Vec<JobType>, String> {
 }
 
 #[tauri::command]
+fn add_job_type(
+    state: State<'_, DbState>,
+    label: String,
+    default_hours: f64,
+) -> Result<i64, String> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return Err("Job description cannot be empty.".into());
+    }
+    let conn = conn_lock(&state)?;
+    conn.execute(
+        "INSERT INTO job_types (label, default_hours) VALUES (?1, ?2)",
+        params![trimmed, default_hours],
+    )
+    .map_err(|e| e.to_string())?;
+    let id = conn.last_insert_rowid();
+    conn
+        .execute(
+            "INSERT INTO job_stories (job_type_id, cause, correction, opcode) VALUES (?1, '', '', '')",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+#[tauri::command]
+fn delete_job_type(state: State<'_, DbState>, id: i64) -> Result<(), String> {
+    let conn = conn_lock(&state)?;
+    conn.execute(
+        "UPDATE ro_lines SET job_type_id = NULL WHERE job_type_id = ?1",
+        params![id],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM job_types WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn update_job_type_default_hours(
+    state: State<'_, DbState>,
+    id: i64,
+    default_hours: f64,
+) -> Result<(), String> {
+    let conn = conn_lock(&state)?;
+    conn.execute(
+        "UPDATE job_types SET default_hours = ?1 WHERE id = ?2",
+        params![default_hours, id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
 fn list_ros_in_period(state: State<'_, DbState>, period_id: i64) -> Result<Vec<RoSummary>, String> {
     let conn = conn_lock(&state)?;
     let (start, end): (String, String) = conn
@@ -282,9 +418,11 @@ fn list_ros_in_period(state: State<'_, DbState>, period_id: i64) -> Result<Vec<R
         .map_err(|e| e.to_string())?;
 
     let q = format!(
-        "SELECT r.id, r.ro_number, r.work_date, r.notes,
+        "SELECT r.id, r.ro_number, r.work_date, r.notes, r.created_at, r.updated_at,
                 COALESCE((SELECT SUM(hours) FROM ro_lines WHERE ro_id = r.id), 0),
-                r.vehicle_model_id, r.vehicle_custom, {}
+                r.vehicle_model_id, r.vehicle_custom, {},
+                r.tread_depth_1, r.tread_depth_2, r.tread_depth_3, r.tread_depth_4,
+                r.brake_mm_1, r.brake_mm_2
          FROM ro_entries r
          LEFT JOIN vehicle_models v ON v.id = r.vehicle_model_id
          WHERE r.work_date >= ?1 AND r.work_date <= ?2
@@ -299,10 +437,57 @@ fn list_ros_in_period(state: State<'_, DbState>, period_id: i64) -> Result<Vec<R
                 ro_number: r.get(1)?,
                 work_date: r.get(2)?,
                 notes: r.get(3)?,
-                total_hours: r.get(4)?,
-                vehicle_model_id: r.get(5)?,
-                vehicle_custom: r.get(6)?,
-                vehicle_display: r.get(7)?,
+                created_at: r.get(4)?,
+                updated_at: r.get(5)?,
+                total_hours: r.get(6)?,
+                vehicle_model_id: r.get(7)?,
+                vehicle_custom: r.get(8)?,
+                vehicle_display: r.get(9)?,
+                tread_depth_1: r.get(10)?,
+                tread_depth_2: r.get(11)?,
+                tread_depth_3: r.get(12)?,
+                tread_depth_4: r.get(13)?,
+                brake_mm_1: r.get(14)?,
+                brake_mm_2: r.get(15)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut v = Vec::new();
+    for x in rows {
+        v.push(x.map_err(|e| e.to_string())?);
+    }
+    Ok(v)
+}
+
+#[tauri::command]
+fn search_ros(state: State<'_, DbState>, query: String) -> Result<Vec<RoSearchHit>, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let conn = conn_lock(&state)?;
+    let sql = "SELECT r.id, r.ro_number, r.work_date,
+                COALESCE((SELECT SUM(hours) FROM ro_lines WHERE ro_id = r.id), 0),
+                (SELECT p.id FROM pay_periods p WHERE p.cycle = 1
+                   AND r.work_date >= p.start_date AND r.work_date <= p.end_date
+                 ORDER BY p.start_date DESC LIMIT 1),
+                (SELECT p.period_index FROM pay_periods p WHERE p.cycle = 1
+                   AND r.work_date >= p.start_date AND r.work_date <= p.end_date
+                 ORDER BY p.start_date DESC LIMIT 1)
+         FROM ro_entries r
+         WHERE INSTR(LOWER(r.ro_number), LOWER(?1)) > 0
+         ORDER BY r.work_date DESC, r.id DESC
+         LIMIT 80";
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![q], |r| {
+            Ok(RoSearchHit {
+                id: r.get(0)?,
+                ro_number: r.get(1)?,
+                work_date: r.get(2)?,
+                total_hours: r.get(3)?,
+                pay_period_id: r.get(4)?,
+                period_index: r.get(5)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -317,9 +502,11 @@ fn list_ros_in_period(state: State<'_, DbState>, period_id: i64) -> Result<Vec<R
 fn get_ro(state: State<'_, DbState>, ro_id: i64) -> Result<RoDetail, String> {
     let conn = conn_lock(&state)?;
     let q = format!(
-        "SELECT r.id, r.ro_number, r.work_date, r.notes,
+        "SELECT r.id, r.ro_number, r.work_date, r.notes, r.created_at, r.updated_at,
                 COALESCE((SELECT SUM(hours) FROM ro_lines WHERE ro_id = r.id), 0),
-                r.vehicle_model_id, r.vehicle_custom, {}
+                r.vehicle_model_id, r.vehicle_custom, {},
+                r.tread_depth_1, r.tread_depth_2, r.tread_depth_3, r.tread_depth_4,
+                r.brake_mm_1, r.brake_mm_2
          FROM ro_entries r
          LEFT JOIN vehicle_models v ON v.id = r.vehicle_model_id
          WHERE r.id = ?1",
@@ -332,10 +519,18 @@ fn get_ro(state: State<'_, DbState>, ro_id: i64) -> Result<RoDetail, String> {
                 ro_number: r.get(1)?,
                 work_date: r.get(2)?,
                 notes: r.get(3)?,
-                total_hours: r.get(4)?,
-                vehicle_model_id: r.get(5)?,
-                vehicle_custom: r.get(6)?,
-                vehicle_display: r.get(7)?,
+                created_at: r.get(4)?,
+                updated_at: r.get(5)?,
+                total_hours: r.get(6)?,
+                vehicle_model_id: r.get(7)?,
+                vehicle_custom: r.get(8)?,
+                vehicle_display: r.get(9)?,
+                tread_depth_1: r.get(10)?,
+                tread_depth_2: r.get(11)?,
+                tread_depth_3: r.get(12)?,
+                tread_depth_4: r.get(13)?,
+                brake_mm_1: r.get(14)?,
+                brake_mm_2: r.get(15)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -367,10 +562,18 @@ fn get_ro(state: State<'_, DbState>, ro_id: i64) -> Result<RoDetail, String> {
         ro_number: summary.ro_number,
         work_date: summary.work_date,
         notes: summary.notes,
+        created_at: summary.created_at,
+        updated_at: summary.updated_at,
         total_hours: summary.total_hours,
         vehicle_model_id: summary.vehicle_model_id,
         vehicle_custom: summary.vehicle_custom,
         vehicle_display: summary.vehicle_display,
+        tread_depth_1: summary.tread_depth_1,
+        tread_depth_2: summary.tread_depth_2,
+        tread_depth_3: summary.tread_depth_3,
+        tread_depth_4: summary.tread_depth_4,
+        brake_mm_1: summary.brake_mm_1,
+        brake_mm_2: summary.brake_mm_2,
         lines,
     })
 }
@@ -387,8 +590,9 @@ fn create_ro(
     let conn = conn_lock(&state)?;
     let created = Local::now().to_rfc3339();
     conn.execute(
-        "INSERT INTO ro_entries (ro_number, work_date, notes, created_at, vehicle_model_id, vehicle_custom)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO ro_entries (ro_number, work_date, notes, created_at, updated_at, vehicle_model_id, vehicle_custom,
+             tread_depth_1, tread_depth_2, tread_depth_3, tread_depth_4, brake_mm_1, brake_mm_2)
+         VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, NULL, NULL, NULL, NULL, NULL, NULL)",
         params![
             ro_number,
             work_date,
@@ -411,17 +615,34 @@ fn update_ro(
     notes: String,
     vehicle_model_id: Option<i64>,
     vehicle_custom: String,
+    tread_depth_1: Option<i32>,
+    tread_depth_2: Option<i32>,
+    tread_depth_3: Option<i32>,
+    tread_depth_4: Option<i32>,
+    brake_mm_1: Option<i32>,
+    brake_mm_2: Option<i32>,
 ) -> Result<(), String> {
     let conn = conn_lock(&state)?;
+    let now = Local::now().to_rfc3339();
     conn.execute(
         "UPDATE ro_entries SET ro_number = ?1, work_date = ?2, notes = ?3,
-         vehicle_model_id = ?4, vehicle_custom = ?5 WHERE id = ?6",
+         vehicle_model_id = ?4, vehicle_custom = ?5, updated_at = ?6,
+         tread_depth_1 = ?7, tread_depth_2 = ?8, tread_depth_3 = ?9, tread_depth_4 = ?10,
+         brake_mm_1 = ?11, brake_mm_2 = ?12
+         WHERE id = ?13",
         params![
             ro_number,
             work_date,
             notes,
             vehicle_model_id,
             vehicle_custom,
+            now,
+            tread_depth_1,
+            tread_depth_2,
+            tread_depth_3,
+            tread_depth_4,
+            brake_mm_1,
+            brake_mm_2,
             id
         ],
     )
@@ -459,6 +680,7 @@ fn add_ro_line(
         params![ro_id, job_type_id, description, hours, max_so],
     )
     .map_err(|e| e.to_string())?;
+    touch_ro_updated(&conn, ro_id)?;
     Ok(conn.last_insert_rowid())
 }
 
@@ -472,19 +694,35 @@ fn update_ro_line(
     sort_order: i32,
 ) -> Result<(), String> {
     let conn = conn_lock(&state)?;
+    let ro_id: i64 = conn
+        .query_row(
+            "SELECT ro_id FROM ro_lines WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
     conn.execute(
         "UPDATE ro_lines SET job_type_id = ?1, description = ?2, hours = ?3, sort_order = ?4 WHERE id = ?5",
         params![job_type_id, description, hours, sort_order, id],
     )
     .map_err(|e| e.to_string())?;
+    touch_ro_updated(&conn, ro_id)?;
     Ok(())
 }
 
 #[tauri::command]
 fn delete_ro_line(state: State<'_, DbState>, id: i64) -> Result<(), String> {
     let conn = conn_lock(&state)?;
+    let ro_id: i64 = conn
+        .query_row(
+            "SELECT ro_id FROM ro_lines WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM ro_lines WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
+    touch_ro_updated(&conn, ro_id)?;
     Ok(())
 }
 
@@ -546,42 +784,33 @@ fn parse_anchor(s: &str) -> Result<NaiveDate, String> {
     NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|e| e.to_string())
 }
 
-/// Week = Sunday (inclusive) through Saturday (inclusive), US-style.
-fn week_bounds(anchor: NaiveDate) -> (NaiveDate, NaiveDate) {
-    let n = match anchor.weekday() {
-        Weekday::Sun => 0,
-        Weekday::Mon => 1,
-        Weekday::Tue => 2,
-        Weekday::Wed => 3,
-        Weekday::Thu => 4,
-        Weekday::Fri => 5,
-        Weekday::Sat => 6,
-    };
-    let start = anchor - Duration::days(n);
-    let end = start + Duration::days(6);
-    (start, end)
-}
-
-fn metrics_range(filter: &str, anchor: NaiveDate) -> Result<(String, String), String> {
+fn metrics_range(filter: &str, anchor: NaiveDate, conn: &Connection) -> Result<(String, String), String> {
     let (from, to) = match filter {
-        "day" => (anchor, anchor),
-        "week" => week_bounds(anchor),
-        "month" => {
-            let y = anchor.year();
-            let m = anchor.month();
-            let start = NaiveDate::from_ymd_opt(y, m, 1).ok_or("bad month start")?;
-            let end = if m == 12 {
-                NaiveDate::from_ymd_opt(y, 12, 31).unwrap()
-            } else {
-                NaiveDate::from_ymd_opt(y, m + 1, 1).unwrap() - Duration::days(1)
-            };
+        "today" | "day" => (anchor, anchor),
+        "period" | "week" => {
+            let anchor_s = anchor.format("%Y-%m-%d").to_string();
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT start_date, end_date FROM pay_periods
+                     WHERE cycle = 1 AND start_date <= ?1 AND end_date >= ?1
+                     ORDER BY start_date DESC LIMIT 1",
+                    params![anchor_s],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let (s, e) = row.ok_or_else(|| {
+                "No pay period covers the selected date.".to_string()
+            })?;
+            let start = NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(|e| e.to_string())?;
+            let end = NaiveDate::parse_from_str(&e, "%Y-%m-%d").map_err(|e| e.to_string())?;
             (start, end)
         }
         "ytd" => {
             let start = NaiveDate::from_ymd_opt(anchor.year(), 1, 1).ok_or("bad ytd")?;
             (start, anchor)
         }
-        _ => return Err("invalid filter".into()),
+        _ => return Err(format!("invalid metrics filter: {filter}")),
     };
     Ok((
         from.format("%Y-%m-%d").to_string(),
@@ -596,8 +825,8 @@ fn get_metrics(
     anchor_date: String,
 ) -> Result<MetricsDetail, String> {
     let anchor = parse_anchor(&anchor_date)?;
-    let (start, end) = metrics_range(&filter, anchor)?;
     let conn = conn_lock(&state)?;
+    let (start, end) = metrics_range(&filter, anchor, &conn)?;
 
     let total_hours: f64 = conn
         .query_row(
@@ -825,16 +1054,84 @@ fn punch_in(state: State<'_, DbState>) -> Result<i64, String> {
 fn punch_out(state: State<'_, DbState>) -> Result<(), String> {
     let conn = conn_lock(&state)?;
     let today = Local::now().format("%Y-%m-%d").to_string();
-    let co = Local::now().to_rfc3339();
+    let now = Local::now().to_rfc3339();
+    let sid: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM work_sessions WHERE work_date = ?1 AND clock_out IS NULL ORDER BY id DESC LIMIT 1",
+            params![today],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(id) = sid {
+        conn.execute(
+            "UPDATE work_breaks SET break_end = ?1 WHERE session_id = ?2 AND break_end IS NULL",
+            params![now, id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
     let n = conn
         .execute(
             "UPDATE work_sessions SET clock_out = ?1
              WHERE id = (SELECT id FROM work_sessions WHERE work_date = ?2 AND clock_out IS NULL ORDER BY id DESC LIMIT 1)",
-            params![co, today],
+            params![now, today],
         )
         .map_err(|e| e.to_string())?;
     if n == 0 {
         return Err("No open session to clock out.".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn start_break(state: State<'_, DbState>) -> Result<i64, String> {
+    let conn = conn_lock(&state)?;
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let sid: i64 = conn
+        .query_row(
+            "SELECT id FROM work_sessions WHERE work_date = ?1 AND clock_out IS NULL ORDER BY id DESC LIMIT 1",
+            params![today],
+            |r| r.get(0),
+        )
+        .map_err(|_| "Clock in before starting a break.".to_string())?;
+    let open_breaks: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM work_breaks WHERE session_id = ?1 AND break_end IS NULL",
+            params![sid],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if open_breaks > 0 {
+        return Err("Already on a break. End break first.".into());
+    }
+    let bs = Local::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO work_breaks (session_id, break_start, break_end) VALUES (?1, ?2, NULL)",
+        params![sid, bs],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(conn.last_insert_rowid())
+}
+
+#[tauri::command]
+fn end_break(state: State<'_, DbState>) -> Result<(), String> {
+    let conn = conn_lock(&state)?;
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let now = Local::now().to_rfc3339();
+    let n = conn
+        .execute(
+            "UPDATE work_breaks SET break_end = ?1
+             WHERE id = (
+               SELECT b.id FROM work_breaks b
+               JOIN work_sessions s ON s.id = b.session_id
+               WHERE s.work_date = ?2 AND s.clock_out IS NULL AND b.break_end IS NULL
+               ORDER BY b.id DESC LIMIT 1
+             )",
+            params![now, today],
+        )
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err("No open break to end.".into());
     }
     Ok(())
 }
@@ -851,9 +1148,20 @@ fn get_clock_status(state: State<'_, DbState>) -> Result<ClockStatus, String> {
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    let (is_open, open_since) = match open_row {
-        Some((_, ci)) => (true, Some(ci)),
-        None => (false, None),
+    let (is_open, open_since, is_on_break, break_since) = match &open_row {
+        Some((sid, ci)) => {
+            let br: Option<String> = conn
+                .query_row(
+                    "SELECT break_start FROM work_breaks WHERE session_id = ?1 AND break_end IS NULL ORDER BY id DESC LIMIT 1",
+                    params![sid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let ib = br.is_some();
+            (true, Some(ci.clone()), ib, br)
+        }
+        None => (false, None, false, None),
     };
     let mut stmt = conn
         .prepare(
@@ -877,8 +1185,23 @@ fn get_clock_status(state: State<'_, DbState>) -> Result<ClockStatus, String> {
     Ok(ClockStatus {
         is_open,
         open_since,
+        is_on_break,
+        break_since,
         sessions_today,
     })
+}
+
+/// Removes all punch sessions for today (local date). Associated breaks cascade-delete.
+#[tauri::command]
+fn reset_today_actual_time(state: State<'_, DbState>) -> Result<(), String> {
+    let conn = conn_lock(&state)?;
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    conn.execute(
+        "DELETE FROM work_sessions WHERE work_date = ?1",
+        params![today],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -946,8 +1269,12 @@ pub fn run() {
             get_current_period,
             list_pay_periods,
             list_job_types,
+            add_job_type,
+            delete_job_type,
+            update_job_type_default_hours,
             list_vehicle_models,
             list_ros_in_period,
+            search_ros,
             get_ro,
             create_ro,
             update_ro,
@@ -963,7 +1290,10 @@ pub fn run() {
             save_story,
             punch_in,
             punch_out,
+            start_break,
+            end_break,
             get_clock_status,
+            reset_today_actual_time,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

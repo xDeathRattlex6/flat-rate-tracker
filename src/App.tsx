@@ -1,9 +1,10 @@
 import { useState } from "react";
+import { HistoryTab } from "./HistoryTab";
 import { HoursTab } from "./HoursTab";
 import { MetricsTab } from "./MetricsTab";
 import { StoriesTab } from "./StoriesTab";
 
-type Tab = "hours" | "metrics" | "stories";
+type Tab = "hours" | "history" | "metrics" | "stories";
 
 export default function App() {
   const [tab, setTab] = useState<Tab>("hours");
@@ -22,6 +23,13 @@ export default function App() {
           </button>
           <button
             type="button"
+            className={tab === "history" ? "active" : ""}
+            onClick={() => setTab("history")}
+          >
+            History
+          </button>
+          <button
+            type="button"
             className={tab === "metrics" ? "active" : ""}
             onClick={() => setTab("metrics")}
           >
@@ -37,7 +45,15 @@ export default function App() {
         </nav>
       </header>
 
-      {tab === "hours" ? <HoursTab /> : tab === "metrics" ? <MetricsTab /> : <StoriesTab />}
+      {tab === "hours" ? (
+        <HoursTab />
+      ) : tab === "history" ? (
+        <HistoryTab />
+      ) : tab === "metrics" ? (
+        <MetricsTab />
+      ) : (
+        <StoriesTab />
+      )}
     </div>
   );
 }

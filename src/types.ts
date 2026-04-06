@@ -26,10 +26,28 @@ export type RoSummary = {
   roNumber: string;
   workDate: string;
   notes: string;
+  createdAt: string;
+  updatedAt: string;
   totalHours: number;
   vehicleModelId: number | null;
   vehicleCustom: string;
   vehicleDisplay: string;
+  /** Tread depth numerators (displayed with /32). */
+  treadDepth1: number | null;
+  treadDepth2: number | null;
+  treadDepth3: number | null;
+  treadDepth4: number | null;
+  brakeMm1: number | null;
+  brakeMm2: number | null;
+};
+
+export type RoSearchHit = {
+  id: number;
+  roNumber: string;
+  workDate: string;
+  totalHours: number;
+  payPeriodId: number | null;
+  periodIndex: number | null;
 };
 
 export type RoDetail = RoSummary & {
@@ -81,7 +99,7 @@ export type StoryDto = {
   opcode: string;
 };
 
-export type MetricsFilter = "day" | "week" | "month" | "ytd";
+export type MetricsFilter = "today" | "period" | "ytd";
 
 export type VehicleModel = {
   id: number;
@@ -99,5 +117,7 @@ export type WorkSessionDto = {
 export type ClockStatus = {
   isOpen: boolean;
   openSince: string | null;
+  isOnBreak: boolean;
+  breakSince: string | null;
   sessionsToday: WorkSessionDto[];
 };
